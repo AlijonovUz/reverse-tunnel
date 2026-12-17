@@ -92,6 +92,7 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[ws] accept error from %s: %v", r.RemoteAddr, err)
 		return
 	}
+	conn.SetReadLimit(16 * 1024 * 1024)
 	defer conn.CloseNow()
 
 	s.mu.Lock()
