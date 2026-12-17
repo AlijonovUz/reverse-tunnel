@@ -17,14 +17,16 @@ import (
 	"github.com/coder/websocket"
 )
 
+// client maintains the WebSocket connection to the tunnel server and forwards requests locally.
 type client struct {
-	serverAddr string
-	localAddr  string
-	tunnelKey  string
-	httpClient *http.Client
-	writeMu    sync.Mutex
+	serverAddr string       // Tunnel server WebSocket URL
+	localAddr  string       // Base URL of the local service receiving forwarded requests
+	tunnelKey  string       // Secret key sent during the WebSocket handshake
+	httpClient *http.Client // HTTP client with timeout for calling the local service
+	writeMu    sync.Mutex   // Serializes WebSocket writes across concurrent request goroutines
 }
 
+// RunClient validates cfg and maintains a persistent reconnect loop until ctx is canceled.
 func RunClient(ctx context.Context, cfg config.Config) error {
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid config: %w", err)
@@ -34,6 +36,7 @@ func RunClient(ctx context.Context, cfg config.Config) error {
 		serverAddr: strings.TrimSpace(cfg.ServerAddr),
 		localAddr:  strings.TrimRight(strings.TrimSpace(cfg.LocalAddr), "/"),
 		tunnelKey:  strings.TrimSpace(cfg.TunnelKey),
+		// Cap each local service request at 30 seconds to match the server tunnel timeout.
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
@@ -52,6 +55,7 @@ func RunClient(ctx context.Context, cfg config.Config) error {
 			log.Printf("[ws] connection error: %v", err)
 		}
 
+		// Back off 2 seconds before reconnecting after a dropped connection.
 		select {
 		case <-ctx.Done():
 			log.Printf("[client] stopped")
@@ -62,6 +66,7 @@ func RunClient(ctx context.Context, cfg config.Config) error {
 	}
 }
 
+// connectAndServe dials the tunnel server and dispatches incoming requests concurrently.
 func (c *client) connectAndServe(ctx context.Context) error {
 	log.Printf("[ws] connecting to %s", c.serverAddr)
 
@@ -92,10 +97,12 @@ func (c *client) connectAndServe(ctx context.Context) error {
 			continue
 		}
 
+		// Handle each request in its own goroutine so slow local responses do not block the read loop.
 		go c.handleRequest(ctx, conn, req)
 	}
 }
 
+// handleRequest replays a tunneled request against localAddr and sends the response back to the server.
 func (c *client) handleRequest(ctx context.Context, conn *websocket.Conn, req request) {
 	start := time.Now()
 	targetURL := c.localAddr + req.Path
@@ -112,9 +119,11 @@ func (c *client) handleRequest(ctx context.Context, conn *websocket.Conn, req re
 	}
 
 	httpReq.Header = http.Header(req.Headers).Clone()
+	// Strip hop-by-hop headers so the local HTTP client manages its own transport connection.
 	httpReq.Header.Del("Connection")
 	httpReq.Header.Del("Upgrade")
 
+	// Return 502 Bad Gateway if the local service is unreachable or fails to respond.
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
 		log.Printf("[forward] [%s] %s %s -> 502 (%s): %v", req.ID, req.Method, req.Path, time.Since(start).Round(time.Millisecond), err)
@@ -147,6 +156,7 @@ func (c *client) handleRequest(ctx context.Context, conn *websocket.Conn, req re
 	})
 }
 
+// sendResponse marshals resp to JSON and writes it to the WebSocket connection safely.
 func (c *client) sendResponse(ctx context.Context, conn *websocket.Conn, resp response) {
 	raw, err := json.Marshal(resp)
 	if err != nil {
@@ -162,6 +172,7 @@ func (c *client) sendResponse(ctx context.Context, conn *websocket.Conn, resp re
 	}
 }
 
+// wsToHTTPURL converts a ws/wss WebSocket URL into an http/https URL for display in logs.
 func wsToHTTPURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	switch {

@@ -16,17 +16,19 @@ import (
 )
 
 const (
-	defaultConfigDir  = ".reverse-tunnel"
-	defaultConfigFile = "config.json"
-	defaultKeyBytes   = 32
+	defaultConfigDir  = ".reverse-tunnel" // Hidden directory in user home for storing config
+	defaultConfigFile = "config.json"     // Default client configuration filename
+	defaultKeyBytes   = 32                // Byte length for auto-generated tunnel keys (256-bit)
 )
 
+// main is the CLI entry point for the tunnel client.
 func main() {
 	if err := run(context.Background(), os.Args[1:]); err != nil {
 		log.Fatal(err)
 	}
 }
 
+// run dispatches the CLI subcommand (init or run) to its handler.
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return errors.New("subcommand is required: init or run")
@@ -42,6 +44,7 @@ func run(ctx context.Context, args []string) error {
 	}
 }
 
+// runInit parses init flags, generates a key if omitted, and writes the client config file.
 func runInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 
@@ -98,6 +101,7 @@ func runInit(args []string) error {
 	return nil
 }
 
+// runClient loads the saved configuration and runs the tunnel client until interrupted.
 func runClient(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 
@@ -120,6 +124,7 @@ func runClient(ctx context.Context, args []string) error {
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Treat signal-initiated context cancellation as a clean exit rather than an error.
 	if err := tunnel.RunClient(sigCtx, cfg); err != nil && !errors.Is(err, context.Canceled) {
 		return fmt.Errorf("client stopped with error: %w", err)
 	}
@@ -127,6 +132,7 @@ func runClient(ctx context.Context, args []string) error {
 	return nil
 }
 
+// defaultConfigPath returns the default path to config.json under the user's home directory.
 func defaultConfigPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {

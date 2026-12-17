@@ -17,15 +17,17 @@ import (
 	"github.com/coder/websocket"
 )
 
+// server manages the active tunnel client WebSocket connection and dispatches incoming HTTP requests.
 type server struct {
-	tunnelKey string
-	mu        sync.Mutex
-	conn      *websocket.Conn
-	writeMu   sync.Mutex
-	pending   map[string]chan response
-	reqSeq    atomic.Uint64
+	tunnelKey string                   // Expected secret key for authenticating client WebSocket connections
+	mu        sync.Mutex               // Guards concurrent access to conn and pending
+	conn      *websocket.Conn          // Currently active tunnel client WebSocket connection
+	writeMu   sync.Mutex               // Serializes WebSocket writes across concurrent HTTP handlers
+	pending   map[string]chan response // In-flight requests awaiting a client response, keyed by request ID
+	reqSeq    atomic.Uint64            // Monotonic counter for generating unique request IDs
 }
 
+// RunServer starts the HTTP/WebSocket server on listenAddr and shuts down gracefully when ctx is canceled.
 func RunServer(ctx context.Context, cfg config.Config, listenAddr string) error {
 	if strings.TrimSpace(cfg.TunnelKey) == "" {
 		return errors.New("tunnel key cannot be empty")
@@ -54,6 +56,7 @@ func RunServer(ctx context.Context, cfg config.Config, listenAddr string) error 
 	go func() {
 		<-ctx.Done()
 		log.Printf("[server] shutdown signal received, stopping %s", listenAddr)
+		// Allow up to 5 seconds for active requests to finish during graceful shutdown.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		errCh <- srv.Shutdown(shutdownCtx)
@@ -72,6 +75,7 @@ func RunServer(ctx context.Context, cfg config.Config, listenAddr string) error 
 	return nil
 }
 
+// handleWS authenticates the tunnel client, registers its connection, and routes incoming responses.
 func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	clientKey := strings.TrimSpace(r.Header.Get(tunnelKeyHeader))
 	if clientKey == "" || clientKey != s.tunnelKey {
@@ -88,6 +92,7 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer conn.CloseNow()
 
 	s.mu.Lock()
+	// Close any existing client connection so only one active tunnel session runs at a time.
 	if s.conn != nil {
 		log.Printf("[ws] replacing existing client connection with %s", r.RemoteAddr)
 		s.conn.Close(websocket.StatusNormalClosure, "replaced by new client")
@@ -99,6 +104,7 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	defer func() {
 		s.mu.Lock()
+		// Clear s.conn only if it still points to this connection (not already replaced).
 		if s.conn == conn {
 			s.conn = nil
 		}
@@ -128,6 +134,7 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		s.mu.Unlock()
 
+		// Deliver the response to the waiting HTTP handler.
 		if ok {
 			ch <- resp
 			close(ch)
@@ -135,6 +142,7 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleHTTP forwards an incoming public HTTP request over WebSocket and writes the tunneled response.
 func (s *server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	reqID := fmt.Sprintf("req-%d", s.reqSeq.Add(1))
@@ -146,6 +154,7 @@ func (s *server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	conn := s.conn
 	s.mu.Unlock()
 
+	// Return 502 Bad Gateway when no tunnel client is connected.
 	if conn == nil {
 		log.Printf("[http] [%s] <- 502 no active client connected", reqID)
 		http.Error(w, "no active tunnel client connected", http.StatusBadGateway)
@@ -165,6 +174,7 @@ func (s *server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	s.pending[reqID] = respCh
 	s.mu.Unlock()
 
+	// Ensure the pending entry is removed on return (response received, cancel, or timeout).
 	defer func() {
 		s.mu.Lock()
 		delete(s.pending, reqID)
@@ -195,6 +205,7 @@ func (s *server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Wait for the client response, caller cancellation, or a 30-second tunnel timeout.
 	select {
 	case resp := <-respCh:
 		for k, vals := range resp.Headers {
