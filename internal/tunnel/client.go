@@ -136,13 +136,23 @@ func (c *client) handleRequest(ctx context.Context, conn *websocket.Conn, req re
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
 		log.Printf("[forward] [%s] %s %s -> 502 (%s): %v", req.ID, req.Method, req.Path, time.Since(start).Round(time.Millisecond), err)
 		c.sendResponse(ctx, conn, response{
 			ID:     req.ID,
 			Status: http.StatusBadGateway,
 			Body:   []byte("failed to read local response"),
+		})
+		return
+	}
+
+	if int64(len(respBody)) > maxBodyBytes {
+		log.Printf("[forward] [%s] %s %s -> 502 (%s): local response too large", req.ID, req.Method, req.Path, time.Since(start).Round(time.Millisecond))
+		c.sendResponse(ctx, conn, response{
+			ID:     req.ID,
+			Status: http.StatusBadGateway,
+			Body:   []byte("local response too large"),
 		})
 		return
 	}

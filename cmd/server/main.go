@@ -12,7 +12,7 @@ import (
 	"syscall"
 )
 
-const envFileName = ".env.example" // Environment file loaded when the server starts
+const envFileName = ".env" // Environment file loaded when the server starts
 
 // main is the entry point for the tunnel server and exits on fatal errors.
 func main() {

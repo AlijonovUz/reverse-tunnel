@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,8 +49,10 @@ func RunServer(ctx context.Context, cfg config.Config, listenAddr string) error 
 	mux.HandleFunc("/", s.handleHTTP)
 
 	srv := &http.Server{
-		Addr:    listenAddr,
-		Handler: mux,
+		Addr:              listenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
@@ -78,7 +81,7 @@ func RunServer(ctx context.Context, cfg config.Config, listenAddr string) error 
 // handleWS authenticates the tunnel client, registers its connection, and routes incoming responses.
 func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	clientKey := strings.TrimSpace(r.Header.Get(tunnelKeyHeader))
-	if clientKey == "" || clientKey != s.tunnelKey {
+	if clientKey == "" || subtle.ConstantTimeCompare([]byte(clientKey), []byte(s.tunnelKey)) != 1 {
 		log.Printf("[ws] unauthorized connection attempt from %s", r.RemoteAddr)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
@@ -161,8 +164,16 @@ func (s *server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			log.Printf("[http] [%s] <- 413 request body too large", reqID)
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+
 		log.Printf("[http] [%s] <- 400 failed to read body: %v", reqID, err)
 		http.Error(w, "failed to read request body", http.StatusBadRequest)
 		return

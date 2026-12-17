@@ -1,6 +1,9 @@
 package tunnel
 
-const tunnelKeyHeader = "X-Tunnel-Key" // HTTP header used to authenticate the client WebSocket handshake
+const (
+	tunnelKeyHeader = "X-Tunnel-Key" // HTTP header used to authenticate the client WebSocket handshake
+	maxBodyBytes    = 10 << 20       // Maximum allowed request/response body size (10 MiB)
+)
 
 // request represents an incoming HTTP request forwarded from the server to the client over WebSocket.
 type request struct {
