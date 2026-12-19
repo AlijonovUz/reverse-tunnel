@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -12,7 +13,7 @@ import (
 	"syscall"
 )
 
-const envFileName = ".env" // Environment file loaded when the server starts
+const envFileName = ".env" // Optional environment file loaded when the server starts
 
 // main is the entry point for the tunnel server and exits on fatal errors.
 func main() {
@@ -21,9 +22,9 @@ func main() {
 	}
 }
 
-// run loads environment variables, sets up signal handling, and starts the tunnel server.
+// run loads optional environment variables, sets up signal handling, and starts the tunnel server.
 func run(ctx context.Context) error {
-	if err := config.LoadDotEnv(envFileName); err != nil {
+	if err := config.LoadDotEnv(envFileName); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("failed to load %s: %w", envFileName, err)
 	}
 
@@ -36,5 +37,9 @@ func run(ctx context.Context) error {
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	return tunnel.RunServer(sigCtx, cfg, listenAddr)
+	if err := tunnel.RunServer(sigCtx, cfg, listenAddr); err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("server stopped with error: %w", err)
+	}
+
+	return nil
 }

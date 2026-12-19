@@ -3,17 +3,23 @@ set -euo pipefail
 
 BIN_NAME="reverse-tunnel"
 BIN_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
+TARGET="$BIN_DIR/$BIN_NAME"
 
 if ! command -v go >/dev/null 2>&1; then
   echo "Error: Go is required to build $BIN_NAME." >&2
   exit 1
 fi
 
-mkdir -p "$BIN_DIR"
-go build -o "$BIN_DIR/$BIN_NAME" ./cmd/client
-chmod +x "$BIN_DIR/$BIN_NAME"
+ACTION="Installed"
+if [ -e "$TARGET" ]; then
+  ACTION="Updated"
+fi
 
-echo "Installed: $BIN_DIR/$BIN_NAME"
+mkdir -p "$BIN_DIR"
+go build -o "$TARGET" ./cmd/client
+chmod +x "$TARGET"
+
+echo "$ACTION: $TARGET"
 
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;

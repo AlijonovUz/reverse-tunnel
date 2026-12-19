@@ -31,15 +31,20 @@ func main() {
 // run dispatches the CLI subcommand (init or run) to its handler.
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
+		printUsage()
 		return errors.New("subcommand is required: init or run")
 	}
 
 	switch args[0] {
+	case "help", "-h", "--help":
+		printUsage()
+		return nil
 	case "init":
 		return runInit(args[1:])
 	case "run":
 		return runClient(ctx, args[1:])
 	default:
+		printUsage()
 		return fmt.Errorf("unknown subcommand %q: expected init or run", args[0])
 	}
 }
@@ -47,6 +52,7 @@ func run(ctx context.Context, args []string) error {
 // runInit parses init flags, generates a key if omitted, and writes the client config file.
 func runInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
 
 	defaultPath, err := defaultConfigPath()
 	if err != nil {
@@ -59,6 +65,9 @@ func runInit(args []string) error {
 	tunnelKey := fs.String("key", "", "tunnel key (if omitted, a new key is generated)")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return fmt.Errorf("failed to parse init flags: %w", err)
 	}
 
@@ -104,6 +113,7 @@ func runInit(args []string) error {
 // runClient loads the saved configuration and runs the tunnel client until interrupted.
 func runClient(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(os.Stdout)
 
 	defaultPath, err := defaultConfigPath()
 	if err != nil {
@@ -113,6 +123,9 @@ func runClient(ctx context.Context, args []string) error {
 	configPath := fs.String("config", defaultPath, "path to config JSON file")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return fmt.Errorf("failed to parse run flags: %w", err)
 	}
 
@@ -130,6 +143,18 @@ func runClient(ctx context.Context, args []string) error {
 	}
 
 	return nil
+}
+
+// printUsage writes top-level CLI help information to standard output.
+func printUsage() {
+	fmt.Println(`Usage:
+  reverse-tunnel-client <command> [flags]
+
+Commands:
+  init    Initialize client configuration file
+  run     Start the reverse tunnel client
+
+Run 'reverse-tunnel-client <command> -h' for command-specific flags.`)
 }
 
 // defaultConfigPath returns the default path to config.json under the user's home directory.

@@ -18,13 +18,29 @@ import (
 	"github.com/coder/websocket"
 )
 
+const tunnelResponseTimeout = 30 * time.Second
+
+// respHead carries response metadata (status code, headers, or error) from handleWS to handleHTTP.
+type respHead struct {
+	status  int
+	headers map[string][]string
+	err     string
+}
+
+// serverStream holds the response header channel and io.Pipe pair for a single in-flight HTTP request.
+type serverStream struct {
+	headCh     chan respHead
+	bodyWriter *io.PipeWriter
+	bodyReader *io.PipeReader
+}
+
 // server manages the active tunnel client WebSocket connection and dispatches incoming HTTP requests.
 type server struct {
 	tunnelKey string                   // Expected secret key for authenticating client WebSocket connections
 	mu        sync.Mutex               // Guards concurrent access to conn and pending
 	conn      *websocket.Conn          // Currently active tunnel client WebSocket connection
 	writeMu   sync.Mutex               // Serializes WebSocket writes across concurrent HTTP handlers
-	pending   map[string]chan response // In-flight requests awaiting a client response, keyed by request ID
+	pending   map[string]*serverStream // In-flight requests awaiting a streamed response, keyed by request ID
 	reqSeq    atomic.Uint64            // Monotonic counter for generating unique request IDs
 }
 
@@ -41,7 +57,7 @@ func RunServer(ctx context.Context, cfg config.Config, listenAddr string) error 
 
 	s := &server{
 		tunnelKey: cfg.TunnelKey,
-		pending:   make(map[string]chan response),
+		pending:   make(map[string]*serverStream),
 	}
 
 	mux := http.NewServeMux()
@@ -78,7 +94,7 @@ func RunServer(ctx context.Context, cfg config.Config, listenAddr string) error 
 	return nil
 }
 
-// handleWS authenticates the tunnel client, registers its connection, and routes incoming responses.
+// handleWS authenticates the tunnel client, registers its connection, and routes incoming frames.
 func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 	clientKey := strings.TrimSpace(r.Header.Get(tunnelKeyHeader))
 	if clientKey == "" || subtle.ConstantTimeCompare([]byte(clientKey), []byte(s.tunnelKey)) != 1 {
@@ -112,7 +128,18 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 		if s.conn == conn {
 			s.conn = nil
 		}
+
+		// Fail all in-flight streams so HTTP handlers do not block after a disconnect.
+		for reqID, st := range s.pending {
+			_ = st.bodyWriter.CloseWithError(errors.New("tunnel client disconnected"))
+			select {
+			case st.headCh <- respHead{err: "tunnel client disconnected"}:
+			default:
+			}
+			delete(s.pending, reqID)
+		}
 		s.mu.Unlock()
+
 		log.Printf("[ws] client disconnected (%s)", r.RemoteAddr)
 	}()
 
@@ -125,28 +152,68 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		var resp response
-		if err := json.Unmarshal(data, &resp); err != nil {
-			log.Printf("[ws] invalid response payload from %s: %v", r.RemoteAddr, err)
+		var frame TunnelFrame
+		if err := json.Unmarshal(data, &frame); err != nil {
+			log.Printf("[ws] invalid frame payload from %s: %v", r.RemoteAddr, err)
 			continue
 		}
 
 		s.mu.Lock()
-		ch, ok := s.pending[resp.ID]
-		if ok {
-			delete(s.pending, resp.ID)
-		}
+		st, ok := s.pending[frame.ReqID]
 		s.mu.Unlock()
+		if !ok {
+			continue
+		}
 
-		// Deliver the response to the waiting HTTP handler.
-		if ok {
-			ch <- resp
-			close(ch)
+		switch frame.Type {
+		case frameRespStart:
+			select {
+			case st.headCh <- respHead{
+				status:  frame.Status,
+				headers: frame.Headers,
+				err:     frame.Error,
+			}:
+			default:
+			}
+
+		case frameRespChunk:
+			if len(frame.Data) > 0 {
+				if _, err := st.bodyWriter.Write(frame.Data); err != nil {
+					_ = st.bodyWriter.CloseWithError(err)
+				}
+			}
+
+		case frameRespEnd:
+			if frame.Error != "" {
+				_ = st.bodyWriter.CloseWithError(errors.New(frame.Error))
+			} else {
+				_ = st.bodyWriter.Close()
+			}
+
+			s.mu.Lock()
+			delete(s.pending, frame.ReqID)
+			s.mu.Unlock()
+
+		case frameCancel:
+			errMsg := frame.Error
+			if errMsg == "" {
+				errMsg = "stream canceled by client"
+			}
+
+			_ = st.bodyWriter.CloseWithError(errors.New(errMsg))
+			select {
+			case st.headCh <- respHead{err: errMsg}:
+			default:
+			}
+
+			s.mu.Lock()
+			delete(s.pending, frame.ReqID)
+			s.mu.Unlock()
 		}
 	}
 }
 
-// handleHTTP forwards an incoming public HTTP request over WebSocket and writes the tunneled response.
+// handleHTTP streams an incoming HTTP request over WebSocket and pipes the tunneled response back.
 func (s *server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	reqID := fmt.Sprintf("req-%d", s.reqSeq.Add(1))
@@ -166,73 +233,111 @@ func (s *server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			log.Printf("[http] [%s] <- 413 request body too large", reqID)
-			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-			return
-		}
-
-		log.Printf("[http] [%s] <- 400 failed to read body: %v", reqID, err)
-		http.Error(w, "failed to read request body", http.StatusBadRequest)
-		return
+	pr, pw := io.Pipe()
+	st := &serverStream{
+		headCh:     make(chan respHead, 1),
+		bodyWriter: pw,
+		bodyReader: pr,
 	}
 
-	respCh := make(chan response, 1)
-
 	s.mu.Lock()
-	s.pending[reqID] = respCh
+	s.pending[reqID] = st
 	s.mu.Unlock()
 
-	// Ensure the pending entry is removed on return (response received, cancel, or timeout).
+	// Ensure pending state and pipe descriptors are cleaned up on every exit path.
 	defer func() {
 		s.mu.Lock()
 		delete(s.pending, reqID)
 		s.mu.Unlock()
+		_ = pr.Close()
+		_ = pw.Close()
 	}()
 
-	reqPayload := request{
-		ID:      reqID,
-		Method:  r.Method,
-		Path:    uri,
-		Headers: r.Header.Clone(),
-		Body:    body,
-	}
-
-	rawReq, err := json.Marshal(reqPayload)
-	if err != nil {
-		log.Printf("[http] [%s] <- 500 marshal error: %v", reqID, err)
-		http.Error(w, "failed to encode tunnel request", http.StatusInternalServerError)
-		return
-	}
-
-	s.writeMu.Lock()
-	writeErr := conn.Write(r.Context(), websocket.MessageText, rawReq)
-	s.writeMu.Unlock()
-	if writeErr != nil {
-		log.Printf("[http] [%s] <- 502 ws write error: %v", reqID, writeErr)
+	// Announce the request metadata before streaming body chunks.
+	if err := s.sendFrame(r.Context(), conn, TunnelFrame{
+		Type:      frameReqStart,
+		ReqID:     reqID,
+		Method:    r.Method,
+		PathQuery: uri,
+		Headers:   r.Header.Clone(),
+	}); err != nil {
+		log.Printf("[http] [%s] <- 502 req_start write error: %v", reqID, err)
 		http.Error(w, "failed to forward request to client", http.StatusBadGateway)
 		return
 	}
 
-	// Wait for the client response, caller cancellation, or a 30-second tunnel timeout.
+	respCtx, cancelResp := context.WithTimeout(r.Context(), tunnelResponseTimeout)
+	defer cancelResp()
+
+	pumpCtx, cancelPump := context.WithCancel(respCtx)
+	defer cancelPump()
+
+	// Stream the request body concurrently so headers/responses can flow without buffering.
+	go func() {
+		err := pumpReaderToFrame(
+			pumpCtx,
+			reqID,
+			frameReqChunk,
+			frameReqEnd,
+			r.Body,
+			defaultChunkSize,
+			func(f TunnelFrame) error {
+				return s.sendFrame(pumpCtx, conn, f)
+			},
+		)
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("[http] [%s] request body pump error: %v", reqID, err)
+		}
+	}()
+
 	select {
-	case resp := <-respCh:
-		for k, vals := range resp.Headers {
+	case head := <-st.headCh:
+		if head.err != "" {
+			log.Printf("[http] [%s] <- 502 upstream error: %s", reqID, head.err)
+			http.Error(w, head.err, http.StatusBadGateway)
+			return
+		}
+		for k, vals := range head.headers {
 			for _, v := range vals {
 				w.Header().Add(k, v)
 			}
 		}
-		w.WriteHeader(resp.Status)
-		_, _ = w.Write(resp.Body)
-		log.Printf("[http] [%s] <- %d (%s)", reqID, resp.Status, time.Since(start).Round(time.Millisecond))
-	case <-r.Context().Done():
-		log.Printf("[http] [%s] <- 504 request canceled (%s)", reqID, time.Since(start).Round(time.Millisecond))
-		http.Error(w, "request canceled", http.StatusGatewayTimeout)
-	case <-time.After(30 * time.Second):
-		log.Printf("[http] [%s] <- 504 tunnel response timeout (%s)", reqID, time.Since(start).Round(time.Millisecond))
-		http.Error(w, "tunnel response timeout", http.StatusGatewayTimeout)
+		status := head.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		w.WriteHeader(status)
+		if _, err := io.Copy(w, st.bodyReader); err != nil {
+			log.Printf("[http] [%s] response stream copy error: %v", reqID, err)
+		}
+		log.Printf("[http] [%s] <- %d (%s)", reqID, status, time.Since(start).Round(time.Millisecond))
+
+	case <-respCtx.Done():
+		cancelPump()
+		reason := respCtx.Err().Error()
+		msg := "request canceled"
+		if errors.Is(respCtx.Err(), context.DeadlineExceeded) {
+			reason = "tunnel response timeout"
+			msg = "tunnel response timeout"
+		}
+		_ = s.sendFrame(context.Background(), conn, TunnelFrame{
+			Type:  frameCancel,
+			ReqID: reqID,
+			Error: reason,
+		})
+		log.Printf("[http] [%s] <- 504 %s (%s)", reqID, msg, time.Since(start).Round(time.Millisecond))
+		http.Error(w, msg, http.StatusGatewayTimeout)
 	}
+}
+
+// sendFrame marshals and writes a single TunnelFrame to WebSocket under writeMu.
+func (s *server) sendFrame(ctx context.Context, conn *websocket.Conn, frame TunnelFrame) error {
+	raw, err := json.Marshal(frame)
+	if err != nil {
+		return err
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return conn.Write(ctx, websocket.MessageText, raw)
 }
